@@ -14,6 +14,7 @@
   7. 网关挂载点下（/app/vnt-nas/core/）也能工作
 """
 
+import gzip
 import http.client
 import os
 import socket
@@ -59,27 +60,62 @@ INDEX_JS = ('fetch("/api/instances");const t="/api/version";'
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen_auth = []
+    seen_enc = []       # 记录上游收到的 Accept-Encoding
+    seen_range = []     # 记录上游收到的 Range
 
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+    def _send(self, code, body, ctype="text/html; charset=utf-8",
+              extra=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def _accepts_gzip(self):
+        """复刻上游 vnt2_web 的 accepts_gzip 语义：
+
+        请求头**完全缺失**才算接受；一旦带了头但值不含 gzip / *，
+        即判为不接受（返回 False）。
+        """
+        vals = self.headers.get_all("Accept-Encoding") or []
+        if not vals:
+            return True
+        for v in vals:
+            for item in v.split(","):
+                coding = item.split(";")[0].strip().lower()
+                if coding in ("gzip", "*"):
+                    return True
+        return False
+
+    def _send_asset(self, body, ctype):
+        """模拟 vnt2_web：前端资源以 gzip 内嵌，仅在客户端接受 gzip 时下发。
+
+        不接受时回 406 与一句 "This embedded asset requires gzip support."
+        —— 这正是内嵌面板整页只显示那行提示的真实行为。
+        """
+        if self._accepts_gzip():
+            return self._send(200, gzip.compress(body), ctype,
+                              {"Content-Encoding": "gzip"})
+        return self._send(
+            406, b"This embedded asset requires gzip support.",
+            "text/plain; charset=utf-8")
+
     def do_GET(self):
         Upstream.seen_auth.append(self.headers.get("Authorization", ""))
+        Upstream.seen_enc.append(self.headers.get("Accept-Encoding", ""))
+        Upstream.seen_range.append(self.headers.get("Range", ""))
         p = self.path.split("?")[0]
         if p in ("/", "/index.html"):
-            return self._send(200, INDEX_HTML.encode())
+            return self._send_asset(INDEX_HTML.encode(), "text/html")
         if p == "/assets/index-abc.js":
-            return self._send(200, INDEX_JS.encode(),
-                              "application/javascript")
+            return self._send_asset(INDEX_JS.encode(), "application/javascript")
         if p == "/assets/index-abc.css":
-            return self._send(200, b"#app{color:red}", "text/css")
+            return self._send_asset(b"#app{color:red}", "text/css")
         if p == "/api/instances":
             return self._send(200, b'{"code":0,"data":[]}',
                               "application/json")
@@ -158,6 +194,39 @@ def main():
     # 现在不再改写 JS：API 由注入的 __VNT_API_REQUEST__ 钩子接管，
     # minify 后的 JS 做字符串替换风险高（曾疑似改坏导致白屏）。
     check("JS 保持原样（不改写）", '"/api/instances"' in js, js[:200])
+
+    # 2b. 嵌入式资源的 gzip 支持（真实回归）
+    # 浏览器未声明 gzip 时，代理也必须替它向上游要 gzip 并就地解压；
+    # 否则上游只回一句 "This embedded asset requires gzip support."，
+    # 内嵌面板整页只显示这行字。
+    print("2b) 嵌入式资源 gzip（代理强制并透明解压）")
+    check("上游收到了 Accept-Encoding: gzip",
+          any("gzip" in (e or "").lower() for e in Upstream.seen_enc),
+          Upstream.seen_enc[:3])
+    check("未出现 'requires gzip support'",
+          "requires gzip support" not in js, js[:120])
+    check("代理未把 content-encoding 透传给浏览器",
+          "gzip" not in hdrs.get("Content-Encoding", "").lower(),
+          hdrs.get("Content-Encoding"))
+    check("JS 长度与原文一致（解压正确）",
+          len(js) == len(INDEX_JS), (len(js), len(INDEX_JS)))
+
+    # 2c. Range 不被转发（上游内嵌资源忽略分段，避免 206/gzip 歧义）
+    print("2c) Range 不转发给上游")
+    Upstream.seen_enc.clear()
+    Upstream.seen_range.clear()
+    c = http.client.HTTPConnection("127.0.0.1", panel_port, timeout=10)
+    c.request("GET", "/core/assets/index-abc.js",
+              headers={"Host": "127.0.0.1:%d" % panel_port,
+                       "Range": "bytes=0-10"})
+    c.getresponse().read()
+    c.close()
+    check("上游始终收到 gzip",
+          all("gzip" in (e or "").lower() for e in Upstream.seen_enc),
+          Upstream.seen_enc[:2])
+    check("上游未收到 Range",
+          all((r or "") == "" for r in Upstream.seen_range),
+          Upstream.seen_range[:2])
 
     # 3. 代理转发时已剥掉 /core 前缀
     print("3) 代理转发路径正确性")

@@ -1,5 +1,5 @@
 appname = vnt-nas
-version = 1.0.0
+version = 1.0.1
 display_name = VNT 组网
 desc = 基于 VNT (vnt2_web) 的异地组网与内网穿透应用。本插件为管理壳：负责设置访问令牌、托管 vnt2_web 核心进程，并支持从 GitHub Releases 在线更新核心二进制。组网的添加、启动与查看由 vnt2_web 自带网页完成。
 platform = all
@@ -15,4 +15,4 @@ checkport = false
 ctl_stop = true
 desktop_uidir = ui
 desktop_applaunchname = vnt-nas.main
-changelog = 首个版本：访问令牌设置、核心在线更新与崩溃自动拉起、组网面板同源内嵌、网络代理与镜像加速、手动上传核心、日志自动清理；并支持 Docker 部署（含 amd64/arm64/armv7 多架构镜像）
+changelog = v1.0.1：修复内嵌组网面板只显示「This embedded asset requires gzip support.」的问题（反向代理改为向上游声明 gzip 并就地解压）。v1.0.0 首个版本：访问令牌设置、核心在线更新与崩溃自动拉起、组网面板同源内嵌、网络代理与镜像加速、手动上传核心、日志自动清理；并支持 Docker 部署（含 amd64/arm64/armv7 多架构镜像）

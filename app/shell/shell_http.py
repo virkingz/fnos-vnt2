@@ -5,6 +5,7 @@
 入口：python3 shell_http.py
 """
 
+import gzip
 import json
 import os
 import posixpath
@@ -714,6 +715,11 @@ class Handler(BaseHTTPRequestHandler):
         改写为带本应用挂载点的前缀，浏览器才会从本应用取资源。
 
         另注入 Authorization，使内嵌后无需手工粘贴令牌。
+
+        必须向上游强制 `Accept-Encoding: gzip`：vnt2_web 的前端资源以
+        gzip 内嵌，其 accepts_gzip() 只在请求头**完全缺失**时才算接受，
+        带了头但不含 gzip（如 urllib 默认的 identity）会回 406 与
+        "This embedded asset requires gzip support."。
         """
         mount = self._mount(raw_path)      # 直连为 ""，网关为 /app/vnt-nas
         prefix = mount + PROXY_PREFIX      # 如 /app/vnt-nas/core
@@ -730,11 +736,25 @@ class Handler(BaseHTTPRequestHandler):
         upstream = "http://127.0.0.1:%d%s" % (S.PORTS["VNT_WEB_PORT"],
                                               target_path)
         headers = {"Authorization": "Bearer %s" % S.get_token()}
-        # 透传少数对渲染有影响的头
-        for k in ("Accept", "Accept-Language", "Range", "User-Agent"):
+        # 透传少数对渲染有影响的头。
+        # 不转发 Range：上游内嵌资源本就忽略分段请求，避免 206 与
+        # 「gzip 部分内容」解压歧义；面板资源都很小，无分段必要。
+        for k in ("Accept", "Accept-Language", "User-Agent"):
             v = self.headers.get(k)
             if v:
                 headers[k] = v
+
+        # vnt2_web 用 RustEmbed 把前端资源**以 gzip 压缩形式**内嵌进二进制
+        # （上游 commit "embed gzip-compressed web assets"）。其服务端
+        # accepts_gzip() 的判定很特别：**请求头完全缺失**才算接受 gzip；
+        # 一旦带了头但其值不含 gzip / *（例如 Python urllib 默认的
+        # "identity"），就判为不接受，直接回 406 与一句
+        # "This embedded asset requires gzip support."——内嵌面板整页只显示这行。
+        # 旧白名单漏掉了 Accept-Encoding，urllib 于是自动带上了 identity，
+        # 正是那句提示的根因。
+        # 这里对上游统一强制 gzip（不能留空、更不能给 identity），
+        # 收到的 gzip 由本代理解压：既能安全改写 HTML，又不依赖浏览器重复解码。
+        headers["Accept-Encoding"] = "gzip"
 
         body = None
         clen = self.headers.get("Content-Length")
@@ -753,10 +773,24 @@ class Handler(BaseHTTPRequestHandler):
                 "原因：%s<br>请确认核心已下载并已启动。" % e)
 
         ctype = ""
+        cenc = ""
         for k, v in (hdrs or {}).items():
-            if k.lower() == "content-type":
+            lk = k.lower()
+            if lk == "content-type":
                 ctype = v
-                break
+            elif lk == "content-encoding":
+                cenc = (v or "").strip().lower()
+
+        # 上游按我们的 Accept-Encoding 回 gzip，这里就地解压：
+        # 之后按未压缩明文改写 / 转发，且必须去掉 content-encoding 头，
+        # 否则浏览器会拿明文再解一次 gzip（ERR_CONTENT_DECODING_FAILED）。
+        if cenc == "gzip" and data:
+            try:
+                data = gzip.decompress(data)
+                cenc = ""
+            except (OSError, EOFError, gzip.BadGzipFile):
+                # 解压失败就退回原样透传（保真优先），保留其 content-encoding
+                pass
 
         # 只改写 HTML：其中的 /assets/... 是绝对路径，浏览器会从站点根取。
         # **不改写 JS**：API 已由注入的 __VNT_API_REQUEST__ 钩子接管，
@@ -775,6 +809,7 @@ class Handler(BaseHTTPRequestHandler):
         # Cache-Control），部分网关/浏览器会因此行为异常。
         skip = {
             "content-type", "content-length",      # 由 _send 按改写后的长度重发
+            "content-encoding",                    # 已在上面按需解压，下面单独回填
             "connection", "transfer-encoding", "keep-alive",
             "server", "date",                      # send_response 会自动补
             "cache-control",                       # _send 统一设为 no-store
@@ -784,6 +819,9 @@ class Handler(BaseHTTPRequestHandler):
             if k.lower() in skip:
                 continue
             out[k] = v
+        # 仅当未成功解压（原样透传）时才把 content-encoding 还回去
+        if cenc:
+            out["Content-Encoding"] = cenc
         return self._send(code, data, ctype or "application/octet-stream", out)
 
     def _error_page(self, code, title, detail):

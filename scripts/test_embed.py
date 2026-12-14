@@ -317,6 +317,15 @@ def test_architecture():
     check("实现 _proxy_panel", "def _proxy_panel" in h)
     check("提供代理对照诊断", "/api/probe_proxy" in h)
 
+    # 上游 vnt2_web 用 RustEmbed 把前端资源以 gzip 内嵌，仅当请求声明
+    # 支持 gzip 时才下发；否则回 "This embedded asset requires gzip support."
+    # （内嵌面板整页只显示这一行）。代理必须主动声明并就地解压。
+    check("代理向上游声明 Accept-Encoding: gzip",
+          '"Accept-Encoding"] = "gzip"' in h)
+    check("代理就地解压 gzip（gzip.decompress）", "gzip.decompress" in h)
+    check("解压后不透传 content-encoding",
+          '"content-encoding"' in h and "out[\"Content-Encoding\"]" in h)
+
     main = open(os.path.join(ROOT, "app", "shell", "shell_main.py"),
                 encoding="utf-8").read()
     check("端口文件记录两个端口",
